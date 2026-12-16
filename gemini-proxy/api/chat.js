@@ -20,7 +20,7 @@ export default async function handler(req, res) {
     }
 
     // Актуальная базовая модель серии 2.5 (вместо flash-lite)
-    const model = "gemini-2.5-flash";
+    const model = "gemini-3.5-flash-lite";
 
     let body = req.body;
     if (typeof body === "string") {
