@@ -19,10 +19,16 @@ export default async function handler(req, res) {
       return res.status(500).json({ error: "GEMINI_API_KEY is not set in Vercel Environment Variables" });
     }
 
-    const model = "gemini-2.5-flash-lite";
+    // Актуальная базовая модель серии 2.5 (вместо flash-lite)
+    const model = "gemini-2.5-flash";
+
     let body = req.body;
     if (typeof body === "string") {
-      body = body ? JSON.parse(body) : {};
+      try {
+        body = body ? JSON.parse(body) : {};
+      } catch {
+        return res.status(400).json({ error: "Invalid JSON body" });
+      }
     } else if (!body || typeof body !== "object") {
       body = {};
     }
@@ -31,17 +37,27 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: "Field 'contents' must be a non-empty array" });
     }
 
+    const payload = {
+      contents: body.contents,
+      systemInstruction: {
+        parts: [{ text: "Ты вежливый ИИ-помощник на сайте. Отвечай кратко и по делу на русском языке." }]
+      },
+      generationConfig: {
+        // Для чат-бота на сайте отключаем глубокое размышление (thinkingBudget: 0),
+        // чтобы ответы приходили максимально быстро и не тратились лишние токены.
+        // Уберите thinkingConfig или задайте число > 0, если нужны сложные рассуждения.
+        thinkingConfig: {
+          thinkingBudget: 0
+        }
+      }
+    };
+
     const r = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: body.contents,
-          systemInstruction: {
-            parts: [{ text: "Ты вежливый ИИ-помощник на сайте. Отвечай кратко и по делу на русском языке." }]
-          }
-        })
+        body: JSON.stringify(payload)
       }
     );
 
