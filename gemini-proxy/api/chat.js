@@ -19,7 +19,7 @@ export default async function handler(req, res) {
       return res.status(500).json({ error: "GEMINI_API_KEY is not set in Vercel Environment Variables" });
     }
 
-    const model = "gemini-3.5-flash-lite";
+    const model = "gemini-2.5-flash-lite";
     let body = req.body;
     if (typeof body === "string") {
       body = body ? JSON.parse(body) : {};
