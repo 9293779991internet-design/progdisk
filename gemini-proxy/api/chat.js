@@ -1,6 +1,10 @@
 const DEFAULT_MODELS = [
   "gemini-3.8-flash",
+  "gemini-3.7-flash",
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
+  "gemini-4-hydrogen",
   "gemini-2.5-flash-lite",
   "gemini-2.5-flash"
 ];
@@ -37,7 +41,7 @@ function appendModelSignature(data, model) {
 
     for (let i = parts.length - 1; i >= 0; i--) {
       if (typeof parts[i]?.text === "string") {
-        if (!parts[i].text.includes(`[Модель:`)) {
+        if (!parts[i].text.includes("[Модель:")) {
           parts[i].text += label;
         }
         appended = true;
@@ -136,7 +140,7 @@ export default async function handler(req, res) {
 <body>
   <div class="box">
     <h1>Progdisk Gemini Proxy</h1>
-    <p>Прокси запущен. Автовыбор модели с подписью использованной модели в ответе.</p>
+    <p>Прокси запущен. Автовыбор модели с резервным переключением и подписью модели в ответе.</p>
     <div class="meta">Приоритет моделей: <code>${models.join(" → ")}</code></div>
     <textarea id="prompt" placeholder="Введите тестовый запрос..."></textarea>
     <button id="send" type="button">Отправить запрос</button>
