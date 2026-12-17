@@ -19,13 +19,10 @@ export default async function handler(req, res) {
       return res.status(500).json({ error: "GEMINI_API_KEY is not set in Vercel Environment Variables" });
     }
 
+    const model = "gemini-3.5-flash-lite";
     let body = req.body;
     if (typeof body === "string") {
-      try {
-        body = body ? JSON.parse(body) : {};
-      } catch {
-        return res.status(400).json({ error: "Invalid JSON in request body" });
-      }
+      body = body ? JSON.parse(body) : {};
     } else if (!body || typeof body !== "object") {
       body = {};
     }
@@ -34,34 +31,13 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: "Field 'contents' must be a non-empty array" });
     }
 
-    // Приводим формат к стандарту Gemini API, если клиент прислал content / imageDataUrl
-    const formattedContents = body.contents.map((item) => {
-      if (Array.isArray(item.parts)) return item;
-
-      const parts = [];
-      if (item.content) {
-        parts.push({ text: String(item.content) });
-      }
-      if (item.imageDataUrl && typeof item.imageDataUrl === "string") {
-        const match = item.imageDataUrl.match(/^data:(.+);base64,(.+)$/);
-        if (match) {
-          parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
-        }
-      }
-      return {
-        role: item.role === "assistant" ? "model" : (item.role || "user"),
-        parts
-      };
-    });
-
-    const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
     const r = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          contents: formattedContents,
+          contents: body.contents,
           systemInstruction: {
             parts: [{ text: "Ты вежливый ИИ-помощник на сайте. Отвечай кратко и по делу на русском языке." }]
           }
