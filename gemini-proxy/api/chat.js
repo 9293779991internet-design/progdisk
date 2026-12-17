@@ -24,6 +24,35 @@ function getCandidateModels() {
   return list;
 }
 
+function appendModelSignature(data, model) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return data;
+
+  data._proxyModel = model;
+
+  const candidate = data?.candidates?.[0];
+  const parts = candidate?.content?.parts;
+  if (Array.isArray(parts)) {
+    const label = `\n\n[Модель: ${model}]`;
+    let appended = false;
+
+    for (let i = parts.length - 1; i >= 0; i--) {
+      if (typeof parts[i]?.text === "string") {
+        if (!parts[i].text.includes(`[Модель:`)) {
+          parts[i].text += label;
+        }
+        appended = true;
+        break;
+      }
+    }
+
+    if (!appended) {
+      parts.push({ text: `[Модель: ${model}]` });
+    }
+  }
+
+  return data;
+}
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -107,7 +136,7 @@ export default async function handler(req, res) {
 <body>
   <div class="box">
     <h1>Progdisk Gemini Proxy</h1>
-    <p>Прокси запущен. Автовыбор модели с резервным переключением при ошибках.</p>
+    <p>Прокси запущен. Автовыбор модели с подписью использованной модели в ответе.</p>
     <div class="meta">Приоритет моделей: <code>${models.join(" → ")}</code></div>
     <textarea id="prompt" placeholder="Введите тестовый запрос..."></textarea>
     <button id="send" type="button">Отправить запрос</button>
@@ -130,8 +159,7 @@ export default async function handler(req, res) {
         });
         const data = await r.json();
         const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        const usedModel = data?._proxyModel ? "[модель: " + data._proxyModel + "]\\n\\n" : "";
-        out.textContent = usedModel + (reply || JSON.stringify(data, null, 2));
+        out.textContent = reply || JSON.stringify(data, null, 2);
       } catch (err) {
         out.textContent = "Ошибка: " + err.message;
       }
@@ -214,9 +242,7 @@ export default async function handler(req, res) {
       }
 
       if (r.ok) {
-        if (data && typeof data === "object" && !Array.isArray(data)) {
-          data._proxyModel = model;
-        }
+        appendModelSignature(data, model);
         return res.status(r.status).json(data);
       }
 
