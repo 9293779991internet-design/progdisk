@@ -17,7 +17,6 @@ export default async function handler(req, res) {
   }
 
   try {
-    // Читаем ключи только из настроек Vercel (GEMINI_API_KEYS через запятую или одиночный GEMINI_API_KEY)
     const rawKeys = process.env.GEMINI_API_KEYS || process.env.GEMINI_API_KEY || "";
     const apiKeys = rawKeys
       .split(",")
@@ -30,7 +29,6 @@ export default async function handler(req, res) {
       });
     }
 
-    // Парсинг входящего JSON
     let body = req.body;
     if (typeof body === "string") {
       try {
@@ -46,7 +44,6 @@ export default async function handler(req, res) {
       return res.status(400).json({ error: "Field 'contents' must be a non-empty array" });
     }
 
-    // Основная и резервные модели
     const defaultModels = [
       "gemini-3.5-flash-lite",
       "gemini-2.5-flash-lite",
@@ -59,7 +56,6 @@ export default async function handler(req, res) {
         ? process.env.GEMINI_MODELS.split(",").map((m) => m.trim()).filter(Boolean)
         : defaultModels;
 
-    // Нормализация формата сообщений
     const formattedContents = body.contents.map((item) => {
       if (Array.isArray(item.parts)) return item;
 
@@ -92,7 +88,6 @@ export default async function handler(req, res) {
       }
     });
 
-    // Перемешиваем ключи при каждом запросе для распределения нагрузки
     const shuffledKeys = [...apiKeys].sort(() => Math.random() - 0.5);
 
     let lastData = null;
@@ -100,14 +95,17 @@ export default async function handler(req, res) {
 
     for (const model of models) {
       for (const apiKey of shuffledKeys) {
-        const r = await fetch(
-          `https://googleapis.com{model}:generateContent?key=${apiKey}`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: payload
-          }
-        );
+        const apiUrl =
+          "https://googleapis.com" +
+          encodeURIComponent(model) +
+          ":generateContent?key=" +
+          encodeURIComponent(apiKey);
+
+        const r = await fetch(apiUrl, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload
+        });
 
         const data = await r.json();
 
@@ -131,7 +129,7 @@ export default async function handler(req, res) {
           errMsg.includes("model");
 
         if (isModelError) {
-          break; // Переключаемся на следующую модель
+          break;
         }
 
         if (!isKeyError) {
