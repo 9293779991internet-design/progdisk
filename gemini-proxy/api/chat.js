@@ -1,16 +1,16 @@
 const DEFAULT_MODELS = [
-  "gemini-3.8-flash"
+  "gemini-3.8-flash",
   "gemini-3.5-flash-lite",
   "gemini-2.5-flash-lite",
   "gemini-2.5-flash"
 ];
 
 function getCandidateModels() {
-  const envModel = (process.env.GEMINI_MODEL || "").trim();
+  const model = process.env.GEMINI_MODEL;
+  const envModel = (model || "").trim();
   const list = [];
 
   if (envModel && envModel.toLowerCase() !== "auto") {
-    // Поддерживает как одну модель, так и список через запятую в GEMINI_MODEL
     for (const m of envModel.split(",")) {
       const clean = m.trim();
       if (clean && !list.includes(clean)) list.push(clean);
@@ -107,7 +107,7 @@ export default async function handler(req, res) {
 <body>
   <div class="box">
     <h1>Progdisk Gemini Proxy</h1>
-    <p>Прокси запущен. Модель выбирается автоматически с fallback при ошибках доступности/лимитов.</p>
+    <p>Прокси запущен. Автовыбор модели с резервным переключением при ошибках.</p>
     <div class="meta">Приоритет моделей: <code>${models.join(" → ")}</code></div>
     <textarea id="prompt" placeholder="Введите тестовый запрос..."></textarea>
     <button id="send" type="button">Отправить запрос</button>
@@ -223,7 +223,6 @@ export default async function handler(req, res) {
       lastStatus = r.status;
       lastData = data;
 
-      // Переходим к следующей модели при 404 (модель недоступна), 429 (лимит) или 500/502/503/504
       const shouldFallback = [404, 429, 500, 502, 503, 504].includes(r.status);
       if (!shouldFallback) {
         break;
