@@ -1,3 +1,28 @@
+const DEFAULT_MODELS = [
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+  "gemini-2.0-flash"
+];
+
+function getCandidateModels() {
+  const envModel = (process.env.GEMINI_MODEL || "").trim();
+  const list = [];
+
+  if (envModel && envModel.toLowerCase() !== "auto") {
+    // Поддерживает как одну модель, так и список через запятую в GEMINI_MODEL
+    for (const m of envModel.split(",")) {
+      const clean = m.trim();
+      if (clean && !list.includes(clean)) list.push(clean);
+    }
+  }
+
+  for (const m of DEFAULT_MODELS) {
+    if (!list.includes(m)) list.push(m);
+  }
+
+  return list;
+}
+
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -8,6 +33,7 @@ export default async function handler(req, res) {
   }
 
   if (req.method === "GET") {
+    const models = getCandidateModels();
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     return res.status(200).send(`<!doctype html>
 <html lang="ru">
@@ -32,7 +58,17 @@ export default async function handler(req, res) {
       padding: 20px;
     }
     h1 { margin: 0 0 8px; font-size: 20px; color: #38bdf8; }
-    p { margin: 0 0 16px; color: #8b949e; font-size: 14px; }
+    p { margin: 0 0 14px; color: #8b949e; font-size: 14px; }
+    .meta {
+      margin-bottom: 14px;
+      padding: 8px 12px;
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      font-size: 12px;
+      color: #9cdcfe;
+      word-break: break-word;
+    }
     textarea {
       width: 100%;
       min-height: 90px;
@@ -70,7 +106,8 @@ export default async function handler(req, res) {
 <body>
   <div class="box">
     <h1>Progdisk Gemini Proxy</h1>
-    <p>Прокси работает. Отправьте POST-запрос с <code>{ contents }</code> или проверьте работу прямо здесь:</p>
+    <p>Прокси запущен. Модель выбирается автоматически с fallback при ошибках доступности/лимитов.</p>
+    <div class="meta">Приоритет моделей: <code>${models.join(" → ")}</code></div>
     <textarea id="prompt" placeholder="Введите тестовый запрос..."></textarea>
     <button id="send" type="button">Отправить запрос</button>
     <pre id="out">Ожидание запроса...</pre>
@@ -92,7 +129,8 @@ export default async function handler(req, res) {
         });
         const data = await r.json();
         const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-        out.textContent = reply || JSON.stringify(data, null, 2);
+        const usedModel = data?._proxyModel ? "[модель: " + data._proxyModel + "]\\n\\n" : "";
+        out.textContent = usedModel + (reply || JSON.stringify(data, null, 2));
       } catch (err) {
         out.textContent = "Ошибка: " + err.message;
       }
@@ -146,23 +184,52 @@ export default async function handler(req, res) {
       };
     });
 
-    const model = process.env.GEMINI_MODEL || "gemini-3.5-flash-lite";
-    const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: formattedContents,
-          systemInstruction: {
-            parts: [{ text: "Ты вежливый ИИ-помощник на сайте. Отвечай кратко и по делу на русском языке." }]
-          }
-        })
+    const payload = JSON.stringify({
+      contents: formattedContents,
+      systemInstruction: {
+        parts: [{ text: "Ты вежливый ИИ-помощник на сайте. Отвечай кратко и по делу на русском языке." }]
       }
-    );
+    });
 
-    const data = await r.json();
-    return res.status(r.status).json(data);
+    const candidates = getCandidateModels();
+    let lastStatus = 500;
+    let lastData = { error: "No models available" };
+
+    for (const model of candidates) {
+      const r = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload
+        }
+      );
+
+      let data;
+      try {
+        data = await r.json();
+      } catch {
+        data = { error: "Invalid JSON response from Gemini API" };
+      }
+
+      if (r.ok) {
+        if (data && typeof data === "object" && !Array.isArray(data)) {
+          data._proxyModel = model;
+        }
+        return res.status(r.status).json(data);
+      }
+
+      lastStatus = r.status;
+      lastData = data;
+
+      // Переходим к следующей модели при 404 (модель недоступна), 429 (лимит) или 500/502/503/504
+      const shouldFallback = [404, 429, 500, 502, 503, 504].includes(r.status);
+      if (!shouldFallback) {
+        break;
+      }
+    }
+
+    return res.status(lastStatus).json(lastData);
   } catch (e) {
     return res.status(500).json({ error: e.message || "Internal Server Error" });
   }
