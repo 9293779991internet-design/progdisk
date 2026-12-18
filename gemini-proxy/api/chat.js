@@ -11,6 +11,14 @@ const DEFAULT_MODELS = [
   "gemini-2.5-flash"
 ];
 
+const REQUEST_TIMEOUT_MS = 25000;
+const STREAM_IDLE_TIMEOUT_MS = 30000;
+const RETRYABLE_STATUSES = new Set([404, 408, 425, 429, 500, 502, 503, 504]);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function getCandidateModels() {
   const model = process.env.GEMINI_MODEL;
   const envModel = (model || "").trim();
@@ -59,13 +67,269 @@ function appendModelSignature(data, model) {
   return data;
 }
 
+function parseBody(req) {
+  let body = req.body;
+  if (typeof body === "string") {
+    return body ? JSON.parse(body) : {};
+  }
+  if (!body || typeof body !== "object") {
+    return {};
+  }
+  return body;
+}
+
+function buildPayload(body) {
+  const formattedContents = body.contents.map((item) => {
+    if (Array.isArray(item.parts)) return item;
+
+    const parts = [];
+    if (item.content) {
+      parts.push({ text: String(item.content) });
+    }
+    if (item.imageDataUrl && typeof item.imageDataUrl === "string") {
+      const match = item.imageDataUrl.match(/^data:(.+);base64,(.+)$/);
+      if (match) {
+        parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
+      }
+    }
+    return {
+      role: item.role === "assistant" ? "model" : (item.role || "user"),
+      parts
+    };
+  });
+
+  return JSON.stringify({
+    contents: formattedContents,
+    systemInstruction: {
+      parts: [{ text: "Ты вежливый ИИ-помощник на сайте. Отвечай кратко и по делу на русском языке." }]
+    }
+  });
+}
+
+async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callModelWithRetry(model, apiKey, payload) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  let lastStatus = 504;
+  let lastData = { error: "Upstream request failed" };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const r = await fetchWithTimeout(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload
+      });
+
+      let data;
+      try {
+        data = await r.json();
+      } catch {
+        data = { error: "Invalid JSON response from Gemini API" };
+      }
+
+      if (r.ok) {
+        return { ok: true, status: r.status, data };
+      }
+
+      lastStatus = r.status;
+      lastData = data;
+
+      if (!RETRYABLE_STATUSES.has(r.status)) {
+        return { ok: false, status: r.status, data };
+      }
+    } catch (err) {
+      const isAbort = err?.name === "AbortError";
+      lastStatus = isAbort ? 504 : 502;
+      lastData = {
+        error: isAbort ? "Gemini API timeout" : (err?.message || "Upstream fetch failed"),
+        model
+      };
+    }
+
+    if (attempt === 0) {
+      await sleep(300 * (attempt + 1));
+    }
+  }
+
+  return { ok: false, status: lastStatus, data: lastData };
+}
+
+function writeSseEvent(res, payload) {
+  if (res.writableEnded || res.destroyed) return;
+  if (typeof payload === "string") {
+    res.write(`data: ${payload}\n\n`);
+  } else {
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  }
+}
+
+async function readStreamWithIdleTimeout(reader, onChunk, idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS) {
+  while (true) {
+    let timer;
+    const readPromise = reader.read();
+    const timeoutPromise = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error("Stream idle timeout")), idleTimeoutMs);
+    });
+
+    let result;
+    try {
+      result = await Promise.race([readPromise, timeoutPromise]);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (result.done) break;
+    onChunk(result.value);
+  }
+}
+
+async function handleStream(req, res, apiKey, payload, candidates) {
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  if (typeof res.flushHeaders === "function") {
+    res.flushHeaders();
+  }
+
+  let clientClosed = false;
+  req.on("close", () => {
+    clientClosed = true;
+  });
+
+  let lastStatus = 504;
+  let lastError = "No models available";
+
+  for (const model of candidates) {
+    if (clientClosed) return;
+
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+    let upstream;
+
+    try {
+      upstream = await fetchWithTimeout(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: payload
+      });
+    } catch (err) {
+      lastStatus = err?.name === "AbortError" ? 504 : 502;
+      lastError = err?.message || "Upstream stream fetch failed";
+      continue;
+    }
+
+    if (!upstream.ok || !upstream.body) {
+      lastStatus = upstream.status;
+      try {
+        const errJson = await upstream.json();
+        lastError = errJson?.error?.message || errJson?.error || `HTTP ${upstream.status}`;
+      } catch {
+        lastError = `HTTP ${upstream.status}`;
+      }
+
+      if (!RETRYABLE_STATUSES.has(upstream.status)) {
+        break;
+      }
+      continue;
+    }
+
+    const decoder = new TextDecoder();
+    const reader = upstream.body.getReader();
+    let buffer = "";
+    let receivedAnyText = false;
+
+    try {
+      await readStreamWithIdleTimeout(reader, (chunk) => {
+        if (clientClosed) return;
+        buffer += decoder.decode(chunk, { stream: true });
+
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr || jsonStr === "[DONE]") continue;
+
+          let parsed;
+          try {
+            parsed = JSON.parse(jsonStr);
+          } catch {
+            continue;
+          }
+
+          const parts = parsed?.candidates?.[0]?.content?.parts;
+          if (!Array.isArray(parts)) continue;
+
+          const text = parts
+            .map((p) => (typeof p?.text === "string" ? p.text : ""))
+            .join("");
+
+          if (text) {
+            receivedAnyText = true;
+            writeSseEvent(res, { delta: text, model });
+          }
+        }
+      });
+
+      if (!clientClosed && receivedAnyText) {
+        writeSseEvent(res, { model, done: true, signature: `\n\n[Модель: ${model}]` });
+        writeSseEvent(res, "[DONE]");
+        res.end();
+        return;
+      }
+
+      lastStatus = 502;
+      lastError = `Empty stream from model ${model}`;
+    } catch (err) {
+      if (clientClosed) return;
+      lastStatus = 504;
+      lastError = err?.message || "Stream interrupted";
+      if (receivedAnyText) {
+        writeSseEvent(res, { error: lastError, model });
+        writeSseEvent(res, "[DONE]");
+        res.end();
+        return;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {}
+    }
+  }
+
+  if (!clientClosed) {
+    writeSseEvent(res, { error: lastError, status: lastStatus });
+    writeSseEvent(res, "[DONE]");
+    res.end();
+  }
+}
+
 module.exports = async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+  res.setHeader("Access-Control-Max-Age", "86400");
+  res.setHeader("Cache-Control", "no-store");
 
   if (req.method === "OPTIONS") {
-    return res.status(200).end();
+    return res.status(204).end();
   }
 
   if (req.method !== "POST") {
@@ -78,84 +342,54 @@ module.exports = async function handler(req, res) {
       return res.status(500).json({ error: "GEMINI_API_KEY is not set in Vercel Environment Variables" });
     }
 
-    let body = req.body;
-    if (typeof body === "string") {
-      try {
-        body = body ? JSON.parse(body) : {};
-      } catch {
-        return res.status(400).json({ error: "Invalid JSON in request body" });
-      }
-    } else if (!body || typeof body !== "object") {
-      body = {};
+    let body;
+    try {
+      body = parseBody(req);
+    } catch {
+      return res.status(400).json({ error: "Invalid JSON in request body" });
     }
 
     if (!Array.isArray(body.contents) || body.contents.length === 0) {
       return res.status(400).json({ error: "Field 'contents' must be a non-empty array" });
     }
 
-    const formattedContents = body.contents.map((item) => {
-      if (Array.isArray(item.parts)) return item;
-
-      const parts = [];
-      if (item.content) {
-        parts.push({ text: String(item.content) });
-      }
-      if (item.imageDataUrl && typeof item.imageDataUrl === "string") {
-        const match = item.imageDataUrl.match(/^data:(.+);base64,(.+)$/);
-        if (match) {
-          parts.push({ inlineData: { mimeType: match[1], data: match[2] } });
-        }
-      }
-      return {
-        role: item.role === "assistant" ? "model" : (item.role || "user"),
-        parts
-      };
-    });
-
-    const payload = JSON.stringify({
-      contents: formattedContents,
-      systemInstruction: {
-        parts: [{ text: "Ты вежливый ИИ-помощник на сайте. Отвечай кратко и по делу на русском языке." }]
-      }
-    });
-
+    const payload = buildPayload(body);
     const candidates = getCandidateModels();
+
+    const wantsStream =
+      body.stream === true ||
+      String(req.headers?.accept || "").includes("text/event-stream");
+
+    if (wantsStream) {
+      return await handleStream(req, res, apiKey, payload, candidates);
+    }
+
     let lastStatus = 500;
     let lastData = { error: "No models available" };
 
     for (const model of candidates) {
-      const r = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: payload
-        }
-      );
+      const result = await callModelWithRetry(model, apiKey, payload);
 
-      let data;
-      try {
-        data = await r.json();
-      } catch {
-        data = { error: "Invalid JSON response from Gemini API" };
+      if (result.ok) {
+        appendModelSignature(result.data, model);
+        return res.status(result.status).json(result.data);
       }
 
-      if (r.ok) {
-        appendModelSignature(data, model);
-        return res.status(r.status).json(data);
-      }
+      lastStatus = result.status;
+      lastData = result.data;
 
-      lastStatus = r.status;
-      lastData = data;
-
-      const shouldFallback = [404, 429, 500, 502, 503, 504].includes(r.status);
-      if (!shouldFallback) {
+      if (!RETRYABLE_STATUSES.has(result.status)) {
         break;
       }
     }
 
     return res.status(lastStatus).json(lastData);
   } catch (e) {
-    return res.status(500).json({ error: e.message || "Internal Server Error" });
+    if (!res.headersSent) {
+      return res.status(500).json({ error: e.message || "Internal Server Error" });
+    }
+    writeSseEvent(res, { error: e.message || "Internal Server Error" });
+    writeSseEvent(res, "[DONE]");
+    res.end();
   }
 };
