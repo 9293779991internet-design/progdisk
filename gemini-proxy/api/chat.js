@@ -1,7 +1,7 @@
 const DEFAULT_MODELS = [
   
   "gemini-2.5-flash-lite",
-  "gemini-2.0-flash"
+  "gemini-2.5-flash"
 ];
 
 function getCandidateModels() {
