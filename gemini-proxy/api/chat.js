@@ -1,24 +1,13 @@
 const DEFAULT_MODELS = [
-  // Поколение Gemini 4 (флагманские и быстрые модели)
   "gemini-4-hydrogen",
-  "gemini-4-neon",
-  "gemini-4-carbon",
-
-  // Поколение Gemini 3.8 / 3.7 / 3.6 (высокие лимиты и баланс скорости)
   "gemini-3.8-flash",
   "gemini-3.7-flash",
   "gemini-3.6-flash",
-
-  // Поколение Gemini 3.5 (максимальная скорость и квоты Free Tier)
   "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
-
-  // Поколение Gemini 3.1 (резервные модели)
   "gemini-3.1-flash-lite",
-  "gemini-3.1-pro-preview",
-
-  // Устаревшие/специальные резервы (на случай, если ключ старый и имеет к ним доступ)
-  "gemini-2.5-flash-lite"
+  "gemini-3.1-Pro-Preview"
+ 
 ];
 
 
