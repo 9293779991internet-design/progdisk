@@ -1,18 +1,29 @@
 const DEFAULT_MODELS = [
+  // Поколение Gemini 4 (флагманские и быстрые модели)
   "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "gemini-4-carbon",
+
+  // Поколение Gemini 3.8 / 3.7 / 3.6 (высокие лимиты и баланс скорости)
   "gemini-3.8-flash",
   "gemini-3.7-flash",
   "gemini-3.6-flash",
+
+  // Поколение Gemini 3.5 (максимальная скорость и квоты Free Tier)
   "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
+
+  // Поколение Gemini 3.1 (резервные модели)
   "gemini-3.1-flash-lite",
-  "gemini-3.1-Pro-Preview"
- 
+  "gemini-3.1-pro-preview",
+
+  // Устаревшие/специальные резервы (на случай, если ключ старый и имеет к ним доступ)
+  "gemini-2.5-flash-lite"
 ];
 
 const REQUEST_TIMEOUT_MS = 25000;
 const STREAM_IDLE_TIMEOUT_MS = 30000;
-const RETRYABLE_STATUSES = new Set([404, 408, 425, 429, 500, 502, 503, 504]);
+const RETRYABLE_STATUSES = new Set([400, 403, 404, 408, 425, 429, 500, 502, 503, 504]);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -107,7 +118,9 @@ function buildPayload(body) {
 
 async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Gemini API request timeout after ${timeoutMs}ms`));
+  }, timeoutMs);
 
   try {
     return await fetch(url, {
@@ -120,7 +133,7 @@ async function fetchWithTimeout(url, options, timeoutMs = REQUEST_TIMEOUT_MS) {
 }
 
 async function callModelWithRetry(model, apiKey, payload) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const url = `https://googleapis.com{model}:generateContent?key=${encodeURIComponent(apiKey)}`;
   let lastStatus = 504;
   let lastData = { error: "Upstream request failed" };
 
@@ -146,11 +159,12 @@ async function callModelWithRetry(model, apiKey, payload) {
       lastStatus = r.status;
       lastData = data;
 
-      if (!RETRYABLE_STATUSES.has(r.status)) {
+      // Если модель не найдена (404) или нет доступа (403), не тратим время на повтор той же модели — сразу идём к следующей
+      if (r.status === 404 || r.status === 403 || !RETRYABLE_STATUSES.has(r.status)) {
         return { ok: false, status: r.status, data };
       }
     } catch (err) {
-      const isAbort = err?.name === "AbortError";
+      const isAbort = err?.name === "AbortError" || String(err?.message || "").includes("timeout");
       lastStatus = isAbort ? 504 : 502;
       lastData = {
         error: isAbort ? "Gemini API timeout" : (err?.message || "Upstream fetch failed"),
@@ -216,7 +230,7 @@ async function handleStream(req, res, apiKey, payload, candidates) {
   for (const model of candidates) {
     if (clientClosed) return;
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+    const url = `https://googleapis.com{model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
     let upstream;
 
     try {
@@ -346,49 +360,3 @@ module.exports = async function handler(req, res) {
       body = parseBody(req);
     } catch {
       return res.status(400).json({ error: "Invalid JSON in request body" });
-    }
-
-    if (!Array.isArray(body.contents) || body.contents.length === 0) {
-      return res.status(400).json({ error: "Field 'contents' must be a non-empty array" });
-    }
-
-    const payload = buildPayload(body);
-    const candidates = getCandidateModels();
-
-    const wantsStream =
-      body.stream === true ||
-      String(req.headers?.accept || "").includes("text/event-stream");
-
-    if (wantsStream) {
-      return await handleStream(req, res, apiKey, payload, candidates);
-    }
-
-    let lastStatus = 500;
-    let lastData = { error: "No models available" };
-
-    for (const model of candidates) {
-      const result = await callModelWithRetry(model, apiKey, payload);
-
-      if (result.ok) {
-        appendModelSignature(result.data, model);
-        return res.status(result.status).json(result.data);
-      }
-
-      lastStatus = result.status;
-      lastData = result.data;
-
-      if (!RETRYABLE_STATUSES.has(result.status)) {
-        break;
-      }
-    }
-
-    return res.status(lastStatus).json(lastData);
-  } catch (e) {
-    if (!res.headersSent) {
-      return res.status(500).json({ error: e.message || "Internal Server Error" });
-    }
-    writeSseEvent(res, { error: e.message || "Internal Server Error" });
-    writeSseEvent(res, "[DONE]");
-    res.end();
-  }
-};
