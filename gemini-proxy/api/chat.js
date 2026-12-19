@@ -7,15 +7,43 @@ const DEFAULT_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-3.1-Pro-Preview"
- 
 ];
 
 const REQUEST_TIMEOUT_MS = 25000;
 const STREAM_IDLE_TIMEOUT_MS = 30000;
 const RETRYABLE_STATUSES = new Set([404, 408, 425, 429, 500, 502, 503, 504]);
+const KEY_ROTATION_STATUSES = new Set([400, 403, 429]);
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function shuffleArray(items) {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function getApiKeys() {
+  const rawSources = [
+    process.env.GEMINI_API_KEY,
+    process.env.GEMINI_API_KEYS
+  ].filter(Boolean);
+
+  const keys = [];
+  for (const raw of rawSources) {
+    for (const part of String(raw).split(/[\s,]+/)) {
+      const clean = part.trim().replace(/^["']|["']$/g, "");
+      if (clean && !keys.includes(clean)) {
+        keys.push(clean);
+      }
+    }
+  }
+
+  return shuffleArray(keys);
 }
 
 function getCandidateModels() {
@@ -195,7 +223,7 @@ async function readStreamWithIdleTimeout(reader, onChunk, idleTimeoutMs = STREAM
   }
 }
 
-async function handleStream(req, res, apiKey, payload, candidates) {
+async function handleStream(req, res, apiKeys, payload, candidates) {
   res.statusCode = 200;
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
@@ -216,100 +244,114 @@ async function handleStream(req, res, apiKey, payload, candidates) {
   for (const model of candidates) {
     if (clientClosed) return;
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
-    let upstream;
+    let switchModel = false;
 
-    try {
-      upstream = await fetchWithTimeout(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: payload
-      });
-    } catch (err) {
-      lastStatus = err?.name === "AbortError" ? 504 : 502;
-      lastError = err?.message || "Upstream stream fetch failed";
-      continue;
-    }
-
-    if (!upstream.ok || !upstream.body) {
-      lastStatus = upstream.status;
-      try {
-        const errJson = await upstream.json();
-        lastError = errJson?.error?.message || errJson?.error || `HTTP ${upstream.status}`;
-      } catch {
-        lastError = `HTTP ${upstream.status}`;
-      }
-
-      if (!RETRYABLE_STATUSES.has(upstream.status)) {
-        break;
-      }
-      continue;
-    }
-
-    const decoder = new TextDecoder();
-    const reader = upstream.body.getReader();
-    let buffer = "";
-    let receivedAnyText = false;
-
-    try {
-      await readStreamWithIdleTimeout(reader, (chunk) => {
-        if (clientClosed) return;
-        buffer += decoder.decode(chunk, { stream: true });
-
-        const lines = buffer.split("\n");
-        buffer = lines.pop() || "";
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith("data:")) continue;
-
-          const jsonStr = line.slice(5).trim();
-          if (!jsonStr || jsonStr === "[DONE]") continue;
-
-          let parsed;
-          try {
-            parsed = JSON.parse(jsonStr);
-          } catch {
-            continue;
-          }
-
-          const parts = parsed?.candidates?.[0]?.content?.parts;
-          if (!Array.isArray(parts)) continue;
-
-          const text = parts
-            .map((p) => (typeof p?.text === "string" ? p.text : ""))
-            .join("");
-
-          if (text) {
-            receivedAnyText = true;
-            writeSseEvent(res, { delta: text, model });
-          }
-        }
-      });
-
-      if (!clientClosed && receivedAnyText) {
-        writeSseEvent(res, { model, done: true, signature: `\n\n[Модель: ${model}]` });
-        writeSseEvent(res, "[DONE]");
-        res.end();
-        return;
-      }
-
-      lastStatus = 502;
-      lastError = `Empty stream from model ${model}`;
-    } catch (err) {
+    for (const apiKey of apiKeys) {
       if (clientClosed) return;
-      lastStatus = 504;
-      lastError = err?.message || "Stream interrupted";
-      if (receivedAnyText) {
-        writeSseEvent(res, { error: lastError, model });
-        writeSseEvent(res, "[DONE]");
-        res.end();
-        return;
-      }
-    } finally {
+
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+      let upstream;
+
       try {
-        reader.releaseLock();
-      } catch {}
+        upstream = await fetchWithTimeout(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: payload
+        });
+      } catch (err) {
+        lastStatus = err?.name === "AbortError" ? 504 : 502;
+        lastError = err?.message || "Upstream stream fetch failed";
+        continue;
+      }
+
+      if (!upstream.ok || !upstream.body) {
+        lastStatus = upstream.status;
+        try {
+          const errJson = await upstream.json();
+          lastError = errJson?.error?.message || errJson?.error || `HTTP ${upstream.status}`;
+        } catch {
+          lastError = `HTTP ${upstream.status}`;
+        }
+
+        if (KEY_ROTATION_STATUSES.has(upstream.status)) {
+          continue;
+        }
+        if (!RETRYABLE_STATUSES.has(upstream.status)) {
+          switchModel = true;
+          break;
+        }
+        continue;
+      }
+
+      const decoder = new TextDecoder();
+      const reader = upstream.body.getReader();
+      let buffer = "";
+      let receivedAnyText = false;
+
+      try {
+        await readStreamWithIdleTimeout(reader, (chunk) => {
+          if (clientClosed) return;
+          buffer += decoder.decode(chunk, { stream: true });
+
+          const lines = buffer.split("\n");
+          buffer = lines.pop() || "";
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.startsWith("data:")) continue;
+
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr || jsonStr === "[DONE]") continue;
+
+            let parsed;
+            try {
+              parsed = JSON.parse(jsonStr);
+            } catch {
+              continue;
+            }
+
+            const parts = parsed?.candidates?.[0]?.content?.parts;
+            if (!Array.isArray(parts)) continue;
+
+            const text = parts
+              .map((p) => (typeof p?.text === "string" ? p.text : ""))
+              .join("");
+
+            if (text) {
+              receivedAnyText = true;
+              writeSseEvent(res, { delta: text, model });
+            }
+          }
+        });
+
+        if (!clientClosed && receivedAnyText) {
+          writeSseEvent(res, { model, done: true, signature: `\n\n[Модель: ${model}]` });
+          writeSseEvent(res, "[DONE]");
+          res.end();
+          return;
+        }
+
+        lastStatus = 502;
+        lastError = `Empty stream from model ${model}`;
+      } catch (err) {
+        if (clientClosed) return;
+        lastStatus = err?.name === "AbortError" ? 504 : 502;
+        lastError = err?.message || "Stream interrupted";
+        if (receivedAnyText) {
+          writeSseEvent(res, { error: lastError, model });
+          writeSseEvent(res, "[DONE]");
+          res.end();
+          return;
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {}
+      }
+    }
+
+    if (switchModel) {
+      continue;
     }
   }
 
@@ -336,8 +378,8 @@ module.exports = async function handler(req, res) {
   }
 
   try {
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
+    const apiKeys = getApiKeys();
+    if (apiKeys.length === 0) {
       return res.status(500).json({ error: "GEMINI_API_KEY is not set in Vercel Environment Variables" });
     }
 
@@ -360,25 +402,37 @@ module.exports = async function handler(req, res) {
       String(req.headers?.accept || "").includes("text/event-stream");
 
     if (wantsStream) {
-      return await handleStream(req, res, apiKey, payload, candidates);
+      return await handleStream(req, res, apiKeys, payload, candidates);
     }
 
     let lastStatus = 500;
     let lastData = { error: "No models available" };
 
     for (const model of candidates) {
-      const result = await callModelWithRetry(model, apiKey, payload);
+      let switchModel = false;
 
-      if (result.ok) {
-        appendModelSignature(result.data, model);
-        return res.status(result.status).json(result.data);
+      for (const apiKey of apiKeys) {
+        const result = await callModelWithRetry(model, apiKey, payload);
+
+        if (result.ok) {
+          appendModelSignature(result.data, model);
+          return res.status(result.status).json(result.data);
+        }
+
+        lastStatus = result.status;
+        lastData = result.data;
+
+        if (KEY_ROTATION_STATUSES.has(result.status)) {
+          continue;
+        }
+        if (!RETRYABLE_STATUSES.has(result.status)) {
+          switchModel = true;
+          break;
+        }
       }
 
-      lastStatus = result.status;
-      lastData = result.data;
-
-      if (!RETRYABLE_STATUSES.has(result.status)) {
-        break;
+      if (switchModel) {
+        continue;
       }
     }
 
