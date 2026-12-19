@@ -9,9 +9,6 @@ const DEFAULT_MODELS = [
   "gemini-3.1-Pro-Preview"
  
 ];
-
-
-
 const REQUEST_TIMEOUT_MS = 25000;
 const STREAM_IDLE_TIMEOUT_MS = 30000;
 const RETRYABLE_STATUSES = new Set([404, 408, 425, 429, 500, 502, 503, 504]);
