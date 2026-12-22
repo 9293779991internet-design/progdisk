@@ -7,7 +7,7 @@ const DEFAULT_MODELS = [
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
   "gemini-3.1-Pro-Preview"
- 
+  
 ];
 
 const REQUEST_TIMEOUT_MS = 25000;
