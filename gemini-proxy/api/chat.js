@@ -12,7 +12,7 @@
    "gemini-1.5-pro",
    "gemini-2.0-flash",
    "gemini-1.5-pro"
- ];
+  ];
 const REQUEST_TIMEOUT_MS = 25000;
 const STREAM_IDLE_TIMEOUT_MS = 30000;
 const RETRYABLE_STATUSES = new Set([404, 408, 425, 429, 500, 502, 503, 504]);
