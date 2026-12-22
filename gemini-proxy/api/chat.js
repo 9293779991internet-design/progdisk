@@ -6,7 +6,12 @@
   "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemini-3.1-Pro-Preview"
+  "gemini-3.1-Pro-Preview",
+  "gemini-2.0-flash",
+   "gemini-1.5-flash", 
+   "gemini-1.5-pro",
+   "gemini-2.0-flash",
+   "gemini-1.5-pro"
  ];
 const REQUEST_TIMEOUT_MS = 25000;
 const STREAM_IDLE_TIMEOUT_MS = 30000;
